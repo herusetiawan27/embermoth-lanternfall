@@ -1,52 +1,53 @@
-// Embermoth: Lanternfall — the hand-in program for make.fun's best arcade
-// game bounty (Node 22, standard library only).
+// main.ts — the hand-in program for Embermoth: Lanternfall.
 //
-// The game itself is the static site in game/ (game/index.html and its ES
-// modules; no build step, no network). This program hands it in: it copies
-// game/ and screenshots/ from beside this file into the output directory and
-// writes dossier.json there with buildDossier from the kit's vendored
-// library, byte for byte as the gate will rebuild it.
+// It copies the game (game/) and its screenshots (screenshots/) from this
+// repository into the output directory and writes dossier.json there with
+// the kit's own buildDossier, so the dossier is byte for byte what the
+// scorer will rebuild from the same files. The output directory is
+// /output under the grader, or $MAKEFUN_OUTPUT_DIR when run by hand:
 //
-// Run it locally the way the grader does, then read what it prints:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
-// Play the game first with: node serve.ts  (then open http://localhost:8080)
+//
+// Node 22 standard library only; no build step, no dependencies.
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { cpSync, existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildDossier, DossierError, type DossierCaps } from './vendor/makefun-game.ts';
+import { buildDossier } from './vendor/makefun-game.ts';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
-const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const repoRoot = dirname(fileURLToPath(import.meta.url));
+const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-// The scorer's caps for this bounty, from the kit's gate description: at
-// most 993 files and 48 MiB under game/, paths of at most 1,000 bytes, at
-// most 4 screenshots of at most 256 KiB each, and the dossier's source text
-// capped at 160 KiB. The dossier is built from the copied output, never
-// from the source tree, so the shipped game is exactly what is graded.
-const caps: DossierCaps = {
-  text_max_bytes: 163840,
-  screenshots: { max: 4, max_bytes: 262144 },
+// The caps the bounty scores dossiers against (see the kit's RULES.txt):
+// the judge's text view is capped, screenshots are few and small, and the
+// game tree has room to spare under the platform limits.
+const DOSSIER_CAPS = {
+  text_max_bytes: 163_840,
+  screenshots: { max: 4, max_bytes: 262_144 },
   game_max_files: 993,
-  game_max_bytes: 50331648,
-  game_path_max_bytes: 1000,
+  game_max_bytes: 50_331_648,
 };
 
-mkdirSync(out, { recursive: true });
-cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) {
-  cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+// Fail loudly on a broken repository instead of handing in a dossier the
+// scorer would reject anyway: the page must exist and at least one
+// screenshot must be present.
+function preflight(): void {
+  const page = join(repoRoot, 'game', 'index.html');
+  if (!existsSync(page)) throw new Error(`missing game page: ${page}`);
+  const shots = readdirSync(join(repoRoot, 'screenshots')).filter((f) => f.endsWith('.jpg'));
+  if (shots.length === 0) throw new Error('no screenshots to hand in');
 }
 
-try {
-  const dossier = buildDossier(out, caps);
-  writeFileSync(join(out, 'dossier.json'), dossier);
-  console.log(`embermoth: handed in game/ and screenshots/; dossier.json is ${dossier.length} bytes`);
-} catch (err) {
-  if (!(err instanceof DossierError)) throw err;
-  // buildDossier refuses an entry the scorer would refuse; its message names
-  // the file and the cap, which is what a local run is for.
-  console.error(`embermoth: dossier refused: ${err.message}`);
-  process.exitCode = 1;
+function handIn(): void {
+  preflight();
+  mkdirSync(outputDir, { recursive: true });
+  for (const dir of ['game', 'screenshots']) {
+    cpSync(join(repoRoot, dir), join(outputDir, dir), { recursive: true });
+  }
+  const dossier = buildDossier(outputDir, DOSSIER_CAPS);
+  writeFileSync(join(outputDir, 'dossier.json'), dossier);
+  const kib = (Buffer.byteLength(dossier) / 1024).toFixed(1);
+  console.log(`Embermoth: Lanternfall handed in -> ${join(outputDir, 'dossier.json')} (${kib} KiB)`);
 }
+
+handIn();

@@ -1,16 +1,28 @@
-// All of the game's sound is synthesised with WebAudio — no audio files, no
-// network. Short oscillator-and-noise voices for the shots, burns and bells,
-// and a slow ember-waltz loop underneath. Sound starts on the first user
-// gesture, as browsers require, and M mutes it.
+// audio.js — all sound is synthesized with WebAudio; there are no audio
+// files. A tiny voice helper plays shaped oscillator blips for effects, and
+// a lookahead scheduler loops a slow 3/4 "ember-waltz": a low root note on
+// beat one and two soft chord stabs after it, cycling through a wistful
+// minor progression while the garden is under attack.
 
 export function createAudio() {
   let ctx = null;
   let master = null;
+  let musicGain = null;
   let muted = false;
   let musicTimer = null;
-  let musicStep = 0;
+  let nextBarAt = 0;
+  let chordIndex = 0;
 
-  const ensure = () => {
+  // Am — F — C — G, voiced low and warm. Frequencies in Hz.
+  const PROGRESSION = [
+    { bass: 110.0, chord: [220.0, 261.63, 329.63] },
+    { bass: 87.31, chord: [174.61, 220.0, 261.63] },
+    { bass: 130.81, chord: [196.0, 261.63, 329.63] },
+    { bass: 98.0, chord: [196.0, 246.94, 293.66] },
+  ];
+  const BAR_SECONDS = 1.9; // one bar of 3/4 at a gentle ~95 bpm
+
+  function ensure() {
     if (ctx) {
       if (ctx.state === 'suspended') ctx.resume();
       return true;
@@ -21,76 +33,135 @@ export function createAudio() {
     master = ctx.createGain();
     master.gain.value = muted ? 0 : 0.5;
     master.connect(ctx.destination);
+    musicGain = ctx.createGain();
+    musicGain.gain.value = 0.16;
+    musicGain.connect(master);
     return true;
-  };
+  }
 
-  /** One short voice: an oscillator gliding from f0 to f1 over `dur` seconds. */
-  const blip = (type, f0, f1, dur, vol, when = 0) => {
-    if (!ctx || muted) return;
-    const t = ctx.currentTime + when;
+  function tone({ freq, freqEnd = null, type = 'sine', dur = 0.15, vol = 0.3, at = 0, dest = null }) {
+    if (!ensure()) return;
+    const t0 = ctx.currentTime + at;
     const osc = ctx.createOscillator();
     const gain = ctx.createGain();
     osc.type = type;
-    osc.frequency.setValueAtTime(f0, t);
-    osc.frequency.exponentialRampToValueAtTime(Math.max(24, f1), t + dur);
-    gain.gain.setValueAtTime(vol, t);
-    gain.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    osc.connect(gain).connect(master);
-    osc.start(t);
-    osc.stop(t + dur + 0.02);
-  };
+    osc.frequency.setValueAtTime(freq, t0);
+    if (freqEnd !== null) osc.frequency.exponentialRampToValueAtTime(Math.max(1, freqEnd), t0 + dur);
+    gain.gain.setValueAtTime(0, t0);
+    gain.gain.linearRampToValueAtTime(vol, t0 + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(gain);
+    gain.connect(dest || master);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.05);
+  }
 
-  /** A burst of filtered noise: the sound of a moth burning up. */
-  const noise = (dur, vol, freq, when = 0) => {
-    if (!ctx || muted) return;
-    const t = ctx.currentTime + when;
+  function noiseBurst({ dur = 0.2, vol = 0.25, at = 0, low = 400, high = 2400 }) {
+    if (!ensure()) return;
+    const t0 = ctx.currentTime + at;
     const len = Math.max(1, Math.floor(ctx.sampleRate * dur));
     const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
     const data = buffer.getChannelData(0);
-    for (let i = 0; i < len; i += 1) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
     const src = ctx.createBufferSource();
     src.buffer = buffer;
     const filter = ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.value = freq;
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(high, t0);
+    filter.frequency.exponentialRampToValueAtTime(low, t0 + dur);
     const gain = ctx.createGain();
     gain.gain.value = vol;
-    src.connect(filter).connect(gain).connect(master);
-    src.start(t);
-  };
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(master);
+    src.start(t0);
+  }
 
-  // The ember-waltz: a slow 3/4 loop of soft triangles over a low root note.
-  const WALTZ = [220, 261.6, 329.6, 261.6, 196, 261.6, 329.6, 392, 174.6, 220, 261.6, 220, 196, 246.9, 293.7, 246.9];
-  const tickMusic = () => {
-    if (!ctx || muted) return;
-    const note = WALTZ[musicStep % WALTZ.length];
-    blip('triangle', note, note, 0.42, 0.055);
-    if (musicStep % 3 === 0) blip('sine', note / 2, note / 2, 0.8, 0.05);
-    musicStep += 1;
-  };
+  function scheduleBar(when) {
+    const step = when - ctx.currentTime;
+    const { bass, chord } = PROGRESSION[chordIndex % PROGRESSION.length];
+    chordIndex += 1;
+    // Beat one: the bass root, soft and round.
+    tone({ freq: bass, type: 'triangle', dur: 0.9, vol: 0.5, at: step, dest: musicGain });
+    // Beats two and three: the chord, brushed in as two quiet stabs.
+    for (const beat of [BAR_SECONDS / 3, (2 * BAR_SECONDS) / 3]) {
+      for (const f of chord) {
+        tone({ freq: f, type: 'sine', dur: 0.5, vol: 0.16, at: step + beat, dest: musicGain });
+      }
+    }
+    // A faint sparkle on top, one bar in two.
+    if (chordIndex % 2 === 0) {
+      tone({ freq: chord[2] * 2, type: 'sine', dur: 0.7, vol: 0.05, at: step + BAR_SECONDS / 3, dest: musicGain });
+    }
+  }
+
+  function pumpMusic() {
+    if (!ctx) return;
+    while (nextBarAt < ctx.currentTime + BAR_SECONDS * 1.5) {
+      scheduleBar(nextBarAt);
+      nextBarAt += BAR_SECONDS;
+    }
+  }
 
   return {
-    /** Call from any click or key press: wakes the context and the music. */
+    // Browsers require a user gesture before audio; main.js calls unlock()
+    // from the first click or keypress.
     unlock() {
       if (!ensure()) return;
-      if (!musicTimer) musicTimer = window.setInterval(tickMusic, 310);
+      if (!musicTimer) {
+        nextBarAt = ctx.currentTime + 0.1;
+        chordIndex = 0;
+        pumpMusic();
+        musicTimer = setInterval(pumpMusic, 400);
+      }
     },
     toggleMute() {
       muted = !muted;
-      if (master) master.gain.value = muted ? 0 : 0.5;
+      if (master && ctx) master.gain.setTargetAtTime(muted ? 0 : 0.5, ctx.currentTime, 0.02);
       return muted;
     },
-    get muted() { return muted; },
-    shoot() { blip('square', 880, 320, 0.07, 0.05); },
-    burn() { noise(0.16, 0.16, 1400); blip('sawtooth', 300, 60, 0.14, 0.06); },
-    bigBurn() { noise(0.5, 0.3, 700); blip('sawtooth', 160, 34, 0.5, 0.16); },
-    hurt() { blip('sawtooth', 220, 46, 0.34, 0.22); noise(0.24, 0.14, 500); },
-    lanternHit() { blip('sine', 1320, 1180, 0.1, 0.07); },
-    pickup(step) { const base = 620 * Math.pow(1.059, Math.min(step, 12)); blip('sine', base, base * 1.5, 0.09, 0.07); },
-    dash() { noise(0.1, 0.06, 2600); },
-    waveStart() { [392, 523, 659].forEach((f, i) => blip('triangle', f, f, 0.16, 0.1, i * 0.09)); },
-    bossRoar() { blip('sawtooth', 82, 55, 0.9, 0.24); blip('sawtooth', 110, 49, 0.9, 0.14, 0.06); },
-    upgrade() { [523, 659, 784, 1046].forEach((f, i) => blip('triangle', f, f, 0.14, 0.09, i * 0.07)); },
-    gameOver() { [392, 330, 262, 196].forEach((f, i) => blip('triangle', f, f * 0.94, 0.3, 0.12, i * 0.22)); },
+    get muted() {
+      return muted;
+    },
+    shoot() {
+      tone({ freq: 880, freqEnd: 320, type: 'square', dur: 0.09, vol: 0.07 });
+    },
+    enemyHit() {
+      tone({ freq: 300, freqEnd: 140, type: 'sawtooth', dur: 0.07, vol: 0.1 });
+    },
+    enemyDie() {
+      noiseBurst({ dur: 0.22, vol: 0.22 });
+      tone({ freq: 520, freqEnd: 60, type: 'triangle', dur: 0.25, vol: 0.2 });
+    },
+    pickup() {
+      tone({ freq: 1180, freqEnd: 1760, type: 'sine', dur: 0.1, vol: 0.14 });
+    },
+    dash() {
+      noiseBurst({ dur: 0.16, vol: 0.12, low: 900, high: 3200 });
+    },
+    hurt() {
+      tone({ freq: 196, freqEnd: 65, type: 'sawtooth', dur: 0.3, vol: 0.28 });
+      noiseBurst({ dur: 0.25, vol: 0.2 });
+    },
+    lanternHurt() {
+      tone({ freq: 146.83, freqEnd: 98, type: 'triangle', dur: 0.3, vol: 0.2 });
+    },
+    gift() {
+      tone({ freq: 523.25, type: 'sine', dur: 0.16, vol: 0.18 });
+      tone({ freq: 659.25, type: 'sine', dur: 0.16, vol: 0.18, at: 0.09 });
+      tone({ freq: 783.99, type: 'sine', dur: 0.3, vol: 0.2, at: 0.18 });
+    },
+    waveClear() {
+      tone({ freq: 392, type: 'triangle', dur: 0.2, vol: 0.2 });
+      tone({ freq: 587.33, type: 'triangle', dur: 0.35, vol: 0.2, at: 0.12 });
+    },
+    gameOver() {
+      tone({ freq: 329.63, freqEnd: 110, type: 'triangle', dur: 1.1, vol: 0.26 });
+      tone({ freq: 164.81, freqEnd: 55, type: 'sine', dur: 1.4, vol: 0.22, at: 0.15 });
+    },
+    bossStir() {
+      tone({ freq: 73.42, freqEnd: 49, type: 'sawtooth', dur: 0.9, vol: 0.3 });
+      noiseBurst({ dur: 0.8, vol: 0.14, low: 120, high: 500 });
+    },
   };
 }

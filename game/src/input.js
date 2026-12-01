@@ -1,98 +1,95 @@
-// Keyboard and mouse, gathered into one place. The game reads a plain control
-// object each frame — move axes, aim point, fire and dash — so the same shape
-// can come from a player, from the screenshot autopilot, or from a test.
+// input.js — one small state object that the rest of the game polls each
+// frame. Keyboard and mouse listeners are attached once at boot; "pressed"
+// edges (keys that went down since the last frame) are tracked separately so
+// menus can react to a tap while movement reads the held state.
 
-import { FIELD } from './config.js';
-
-const MOVE_KEYS = {
-  KeyW: 'up', ArrowUp: 'up',
-  KeyS: 'down', ArrowDown: 'down',
-  KeyA: 'left', ArrowLeft: 'left',
-  KeyD: 'right', ArrowRight: 'right',
-};
-
-/**
- * Attach listeners to the canvas and return the live input state plus the
- * one-shot key presses (start, pause, mute, upgrade picks) as they happen.
- */
 export function createInput(canvas) {
-  const held = { up: false, down: false, left: false, right: false };
-  const input = {
-    mouseX: FIELD.width / 2,
-    mouseY: FIELD.height / 2 - 120,
-    firing: false,
-    dashHeld: false,
-    pressed: [], // one-shot key codes, drained by the game each frame
-    clicked: null, // canvas-space point of the latest click, drained each frame
-  };
+  const held = new Set();
+  const pressed = new Set();
+  const mouse = { x: 0, y: 0, down: false, rightDown: false };
+  let scaleX = 1;
+  let scaleY = 1;
 
-  const toField = (event) => {
-    const rect = canvas.getBoundingClientRect();
-    return {
-      x: ((event.clientX - rect.left) / rect.width) * FIELD.width,
-      y: ((event.clientY - rect.top) / rect.height) * FIELD.height,
-    };
-  };
+  function track(code) {
+    if (!held.has(code)) pressed.add(code);
+    held.add(code);
+  }
 
-  canvas.addEventListener('mousemove', (event) => {
-    const p = toField(event);
-    input.mouseX = p.x;
-    input.mouseY = p.y;
-  });
-  canvas.addEventListener('mousedown', (event) => {
-    const p = toField(event);
-    input.mouseX = p.x;
-    input.mouseY = p.y;
-    if (event.button === 0) {
-      input.firing = true;
-      input.clicked = p;
+  window.addEventListener('keydown', (ev) => {
+    if (ev.repeat) return;
+    track(ev.code);
+    // Keep the page from scrolling on the keys the game uses.
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(ev.code)) {
+      ev.preventDefault();
     }
-    if (event.button === 2) input.dashHeld = true;
   });
-  window.addEventListener('mouseup', (event) => {
-    if (event.button === 0) input.firing = false;
-    if (event.button === 2) input.dashHeld = false;
-  });
-  canvas.addEventListener('contextmenu', (event) => event.preventDefault());
-
-  window.addEventListener('keydown', (event) => {
-    const move = MOVE_KEYS[event.code];
-    if (move) {
-      held[move] = true;
-      event.preventDefault();
-    }
-    if (event.code === 'Space') {
-      input.firing = true;
-      event.preventDefault();
-    }
-    if (event.code === 'ShiftLeft' || event.code === 'ShiftRight') input.dashHeld = true;
-    if (!event.repeat) input.pressed.push(event.code);
-  });
-  window.addEventListener('keyup', (event) => {
-    const move = MOVE_KEYS[event.code];
-    if (move) held[move] = false;
-    if (event.code === 'Space') input.firing = false;
-    if (event.code === 'ShiftLeft' || event.code === 'ShiftRight') input.dashHeld = false;
-  });
+  window.addEventListener('keyup', (ev) => held.delete(ev.code));
   window.addEventListener('blur', () => {
-    held.up = held.down = held.left = held.right = false;
-    input.firing = false;
-    input.dashHeld = false;
+    held.clear();
+    mouse.down = false;
+    mouse.rightDown = false;
   });
 
-  /** The control object the world steps with, built from the live state. */
-  input.control = (player) => ({
-    moveX: (held.right ? 1 : 0) - (held.left ? 1 : 0),
-    moveY: (held.down ? 1 : 0) - (held.up ? 1 : 0),
-    aimX: input.mouseX,
-    aimY: input.mouseY,
-    firing: input.firing,
-    dash: input.dashHeld,
-    // Space fires toward the mouse too; without a mouse move the keeper aims
-    // at whatever is nearest, which the world resolves when aim is unset.
-    autoAim: false,
-    px: player ? player.x : 0,
-    py: player ? player.y : 0,
+  function toGameCoords(ev) {
+    const rect = canvas.getBoundingClientRect();
+    mouse.x = (ev.clientX - rect.left) * scaleX;
+    mouse.y = (ev.clientY - rect.top) * scaleY;
+  }
+
+  canvas.addEventListener('mousemove', toGameCoords);
+  canvas.addEventListener('mousedown', (ev) => {
+    toGameCoords(ev);
+    if (ev.button === 0) {
+      mouse.down = true;
+      pressed.add('MouseLeft');
+    }
+    if (ev.button === 2) {
+      mouse.rightDown = true;
+      pressed.add('MouseRight');
+    }
   });
-  return input;
+  window.addEventListener('mouseup', (ev) => {
+    if (ev.button === 0) mouse.down = false;
+    if (ev.button === 2) mouse.rightDown = false;
+  });
+  canvas.addEventListener('contextmenu', (ev) => ev.preventDefault());
+
+  return {
+    mouse,
+    // Called by main.js whenever the canvas backing store is resized, so
+    // mouse positions can be mapped into logical stage coordinates.
+    setScale(sx, sy) {
+      scaleX = sx;
+      scaleY = sy;
+    },
+    down(code) {
+      return held.has(code);
+    },
+    tapped(code) {
+      return pressed.has(code);
+    },
+    // Movement axes from either WASD or the arrow keys, each in [-1, 1].
+    axisX() {
+      let v = 0;
+      if (held.has('KeyA') || held.has('ArrowLeft')) v -= 1;
+      if (held.has('KeyD') || held.has('ArrowRight')) v += 1;
+      return v;
+    },
+    axisY() {
+      let v = 0;
+      if (held.has('KeyW') || held.has('ArrowUp')) v -= 1;
+      if (held.has('KeyS') || held.has('ArrowDown')) v += 1;
+      return v;
+    },
+    firing() {
+      return mouse.down || held.has('Space');
+    },
+    dashHeld() {
+      return held.has('ShiftLeft') || held.has('ShiftRight') || mouse.rightDown;
+    },
+    // Clears the per-frame tap edges; main.js calls this at the end of a tick.
+    endFrame() {
+      pressed.clear();
+    },
+  };
 }

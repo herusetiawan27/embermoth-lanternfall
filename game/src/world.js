@@ -1,615 +1,608 @@
-// The world: every rule of Embermoth, stepped at a fixed rate. It owns the
-// keeper, the lantern, the moths, the bolts, the sap and the score, and it
-// speaks to the rest of the game through events ('shoot', 'burn', 'hurt', ...)
-// that main.js turns into sound. Nothing here touches the canvas or the DOM,
-// so the screenshot scenes can step the same world the player plays.
+// world.js — the whole simulation: keeper, lantern, enemies, bolts, orbs,
+// sap, particles and score. Rendering and sound live elsewhere; whenever
+// something audible happens the world pushes a cue name onto state.events
+// and main.js turns those into sound effects after the tick.
 
-import { COMBO, FIELD, FOE, LANTERN, PLAYER, SAP } from './config.js';
-import { makeRandom } from './random.js';
-import { BOSS, foeScaling, isBossWave, waveGroups } from './waves.js';
+import {
+  VIEW_W, VIEW_H, LANTERN_X, LANTERN_Y, LANTERN_MAX_LIGHT, LANTERN_HIT_RADIUS,
+  PLAYER_START_HEARTS, PLAYER_RADIUS, PLAYER_SPEED, PLAYER_ACCEL, PLAYER_DRAG,
+  BOLT_SPEED, BASE_FIRE_INTERVAL, DASH_TIME, DASH_SPEED, DASH_COOLDOWN,
+  HURT_INVULN_TIME, COMBO_WINDOW, COMBO_MAX, GRAZE_POINTS, GRAZE_DISTANCE,
+  WAVE_CLEAR_BONUS, SAP_PER_KILL_MIN, SAP_PER_KILL_MAX, SAP_MAGNET_RADIUS,
+  SAP_PICKUP_RADIUS, SAP_FLY_SPEED, ENEMY_TYPES, ORB_SPEED, ORB_RADIUS,
+  BOSS_BASE_HP, BOSS_HP_PER_CYCLE, BOSS_RADIUS, BOSS_SCORE,
+} from './config.js';
+import { range, int, chance, rimPoint, shuffled } from './random.js';
+import { queueForWave, isBossWave } from './waves.js';
+import { drawOffers } from './upgrades.js';
 
-const TAU = Math.PI * 2;
+let nextId = 1;
 
-export function createWorld(seed) {
-  const rng = makeRandom(seed);
-  const world = {
-    rng,
+function freshPlayer() {
+  return {
+    x: LANTERN_X, y: LANTERN_Y + 120, vx: 0, vy: 0,
+    radius: PLAYER_RADIUS,
+    hearts: PLAYER_START_HEARTS, maxHearts: PLAYER_START_HEARTS,
+    fireTimer: 0, dashTimer: 0, dashCooldown: 0, dashDirX: 1, dashDirY: 0,
+    invuln: 0, aimAngle: -Math.PI / 2, wingPhase: 0,
+  };
+}
+
+function freshModifiers() {
+  return {
+    streams: 1, pierce: 0, fireMult: 1, fireStacks: 0,
+    speedMult: 1, speedStacks: 0,
+    magnetMult: 1, magnetStacks: 0,
+    drainMult: 1, glassStacks: 0,
+    novaLevel: 0, novaTimer: 0,
+    dashCooldownMult: 1, dashDamage: 1, trailStacks: 0,
+  };
+}
+
+export function createWorld() {
+  return {
+    phase: 'title', // title | combat | gift | over
     time: 0,
-    events: [],
-    shake: 0,
-    // The run.
-    score: 0,
-    lives: PLAYER.lives,
     wave: 0,
+    score: 0,
+    best: 0,
     sapCollected: 0,
-    burned: 0,
-    over: null, // null | 'lives' | 'lantern'
-    waveActive: false,
-    // The keeper and its grown stats.
-    player: null,
-    stats: null,
-    lantern: { x: LANTERN.x, y: LANTERN.y, light: LANTERN.maxLight, max: LANTERN.maxLight, gnawers: 0 },
-    // Combo scoring.
-    combo: { count: 0, timer: 0, multiplier: 1 },
-    // Entities.
-    foes: [],
+    kills: 0,
+    player: freshPlayer(),
+    lantern: { x: LANTERN_X, y: LANTERN_Y, light: LANTERN_MAX_LIGHT, maxLight: LANTERN_MAX_LIGHT, gnawFlash: 0 },
+    modifiers: freshModifiers(),
+    combo: { chain: 0, mult: 1, timer: 0 },
+    enemies: [],
+    boss: null,
     bolts: [],
     orbs: [],
     saps: [],
     particles: [],
-    popups: [],
-    boss: null,
+    floaters: [],
     spawnQueue: [],
-    banner: 0, // seconds of wave banner left to show
+    spawnTimer: 0,
+    offers: [],
+    overReason: '',
+    banner: '', // flavour line for the current wave
+    events: [],
   };
+}
 
-  const freshStats = () => ({
-    fireInterval: PLAYER.fireInterval,
-    boltDamage: PLAYER.boltDamage,
-    boltSpeed: PLAYER.boltSpeed,
-    streams: 1,
-    pierce: 0,
-    speed: PLAYER.speed,
-    magnetRadius: SAP.magnetRadius,
-    novaEvery: 0,
-    novaTimer: 0,
-    dashCooldown: PLAYER.dashCooldown,
-    taken: {},
-    maxLives: PLAYER.maxLives,
-  });
+export function resetRun(state) {
+  state.phase = 'combat';
+  state.time = 0;
+  state.score = 0;
+  state.sapCollected = 0;
+  state.kills = 0;
+  state.player = freshPlayer();
+  state.lantern.light = state.lantern.maxLight;
+  state.lantern.gnawFlash = 0;
+  state.modifiers = freshModifiers();
+  state.combo = { chain: 0, mult: 1, timer: 0 };
+  state.enemies = [];
+  state.boss = null;
+  state.bolts = [];
+  state.orbs = [];
+  state.saps = [];
+  state.particles = [];
+  state.floaters = [];
+  state.offers = [];
+  state.overReason = '';
+  startWave(state, 1);
+}
 
-  const freshPlayer = () => ({
-    x: FIELD.width / 2,
-    y: FIELD.height - 150,
-    radius: PLAYER.radius,
-    vx: 0,
-    vy: 0,
-    aim: -Math.PI / 2,
-    fireTimer: 0,
-    dashTimer: 0,
-    dashCooldownTimer: 0,
-    dashDirX: 0,
-    dashDirY: -1,
-    invincibleTimer: 0,
-    wingPhase: rng.range(0, TAU),
-  });
+export function startWave(state, wave) {
+  state.wave = wave;
+  state.spawnQueue = queueForWave(wave).slice();
+  state.spawnTimer = 0;
+  state.phase = 'combat';
+  if (isBossWave(wave)) state.events.push('boss');
+}
 
-  world.reset = () => {
-    world.time = 0;
-    world.score = 0;
-    world.lives = PLAYER.lives;
-    world.wave = 0;
-    world.sapCollected = 0;
-    world.burned = 0;
-    world.over = null;
-    world.waveActive = false;
-    world.player = freshPlayer();
-    world.stats = freshStats();
-    world.lantern.light = LANTERN.maxLight;
-    world.lantern.gnawers = 0;
-    world.combo = { count: 0, timer: 0, multiplier: 1 };
-    world.foes = [];
-    world.bolts = [];
-    world.orbs = [];
-    world.saps = [];
-    world.particles = [];
-    world.popups = [];
-    world.boss = null;
-    world.spawnQueue = [];
-    world.banner = 0;
-    world.shake = 0;
-  };
+function cue(state, name) {
+  state.events.push(name);
+}
 
-  // ---- spawning -----------------------------------------------------------
+function addFloater(state, x, y, text, color) {
+  state.floaters.push({ x, y, text, color: color || '#ffe9c4', life: 0.9, maxLife: 0.9 });
+}
 
-  const spawnFoe = (kind, x, y) => {
-    const base = FOE[kind];
-    const scale = foeScaling(kind, world.wave);
-    const foe = {
-      kind, x, y, vx: 0, vy: 0,
-      hp: scale.hp, maxHp: scale.hp,
-      radius: base.radius, speed: scale.speed,
-      score: base.score, sap: base.sap, drain: base.drain,
-      age: rng.range(0, 100), phase: rng.range(0, TAU),
-      flash: 0, state: 'enter', stateTimer: rng.range(0.3, 0.7),
-      fireTimer: rng.range(1.4, 2.6), grazed: false, gnawing: false,
-      burstTimer: BOSS.burstEvery, summonTimer: BOSS.summonEvery, chargeTimer: BOSS.chargeEvery,
-      chargeState: '', chargeDirX: 0, chargeDirY: 0,
+function burst(state, x, y, count, color, speed, size) {
+  for (let i = 0; i < count; i++) {
+    const a = range(0, Math.PI * 2);
+    const v = range(speed * 0.3, speed);
+    state.particles.push({
+      x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v,
+      life: range(0.25, 0.6), maxLife: 0.6, color, size: range(1.5, size),
+    });
+  }
+}
+
+// ---------------------------------------------------------------- enemies
+
+function spawnEnemy(state, kind) {
+  const p = rimPoint(VIEW_W, VIEW_H, 36);
+  if (kind === 'duskmaw') {
+    const cycle = Math.floor(state.wave / 5) - 1;
+    const hp = BOSS_BASE_HP + cycle * BOSS_HP_PER_CYCLE;
+    state.boss = {
+      id: nextId++, kind, x: VIEW_W / 2, y: -BOSS_RADIUS - 10, vx: 0, vy: 0,
+      hp, maxHp: hp, radius: BOSS_RADIUS, t: 0,
+      mode: 'enter', modeTimer: 1.6, burstTimer: 2.6, summonTimer: 5.5,
+      chargeX: 0, chargeY: 0, flash: 0,
     };
-    world.foes.push(foe);
-    if (kind === 'duskmaw') world.boss = foe;
-    return foe;
+    return;
+  }
+  const base = ENEMY_TYPES[kind];
+  const e = {
+    id: nextId++, kind, x: p.x, y: p.y, vx: 0, vy: 0,
+    hp: base.hp, maxHp: base.hp, radius: base.radius,
+    t: range(0, 10), seed: range(0, Math.PI * 2),
+    mode: 'chase', modeTimer: range(0.5, 1.5),
+    dartX: 0, dartY: 0, gnawing: false, flash: 0,
   };
+  state.enemies.push(e);
+}
 
-  world.startWave = () => {
-    world.wave += 1;
-    world.waveActive = true;
-    world.banner = 2.0;
-    world.spawnQueue = [];
-    if (isBossWave(world.wave)) {
-      world.spawnQueue.push({ kind: 'duskmaw', at: 1.2 });
-      for (let t = 9; t < 70; t += 7) world.spawnQueue.push({ kind: 'gloommoth', at: t });
-      world.events.push('bossRoar');
-    } else {
-      let at = 0.8;
-      for (const group of waveGroups(world.wave)) {
-        for (let i = 0; i < group.count; i += 1) {
-          world.spawnQueue.push({ kind: group.kind, at });
-          at += group.gap * rng.range(0.75, 1.25);
-        }
-        at += 1.2;
-      }
-      world.events.push('waveStart');
+function hurtEnemy(state, e, dmg) {
+  e.hp -= dmg;
+  e.flash = 0.12;
+  if (e.hp > 0) {
+    cue(state, 'hit');
+    return;
+  }
+  killEnemy(state, e);
+}
+
+function killEnemy(state, e) {
+  e.dead = true;
+  state.kills += 1;
+  const combo = state.combo;
+  combo.chain += 1;
+  combo.timer = COMBO_WINDOW;
+  combo.mult = Math.min(COMBO_MAX, 1 + Math.floor(combo.chain / 2));
+  const base = e.kind === 'duskmaw' ? BOSS_SCORE : ENEMY_TYPES[e.kind].score;
+  const gained = base * combo.mult;
+  state.score += gained;
+  addFloater(state, e.x, e.y - 14, `+${gained}`, '#ffd98f');
+  burst(state, e.x, e.y, e.kind === 'duskmaw' ? 60 : 14, e.kind === 'duskmaw' ? '#8b5cf6' : '#b9a7ff', 190, 4);
+  cue(state, 'die');
+  const drops = int(SAP_PER_KILL_MIN, SAP_PER_KILL_MAX);
+  for (let i = 0; i < drops; i++) {
+    const a = range(0, Math.PI * 2);
+    const v = range(30, 110);
+    state.saps.push({ x: e.x, y: e.y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, t: range(0, 6) });
+  }
+  if (e.kind === 'duskmaw') state.boss = null;
+}
+
+function hurtPlayer(state) {
+  const p = state.player;
+  if (p.invuln > 0 || state.phase !== 'combat') return;
+  p.hearts -= 1;
+  p.invuln = HURT_INVULN_TIME;
+  burst(state, p.x, p.y, 18, '#ff6b81', 220, 4);
+  cue(state, 'hurt');
+  if (p.hearts <= 0) endRun(state, 'hearts');
+}
+
+function damageLantern(state, amount) {
+  state.lantern.light -= amount;
+  state.lantern.gnawFlash = 0.15;
+  if (state.lantern.light <= 0) {
+    state.lantern.light = 0;
+    endRun(state, 'lantern');
+  }
+}
+
+function endRun(state, reason) {
+  if (state.phase === 'over') return;
+  state.phase = 'over';
+  state.overReason = reason;
+  state.best = Math.max(state.best, state.score);
+  burst(state, state.lantern.x, state.lantern.y, 70, '#ffbf5e', 260, 5);
+  cue(state, 'gameOver');
+}
+
+// ------------------------------------------------------------- behaviours
+
+function steer(e, tx, ty, speed, dt, turn) {
+  const dx = tx - e.x;
+  const dy = ty - e.y;
+  const d = Math.hypot(dx, dy) || 1;
+  const wantX = (dx / d) * speed;
+  const wantY = (dy / d) * speed;
+  e.vx += (wantX - e.vx) * Math.min(1, turn * dt);
+  e.vy += (wantY - e.vy) * Math.min(1, turn * dt);
+  e.x += e.vx * dt;
+  e.y += e.vy * dt;
+}
+
+function updateMoth(state, e, dt) {
+  const L = state.lantern;
+  const d = Math.hypot(L.x - e.x, L.y - e.y);
+  const stopAt = LANTERN_HIT_RADIUS + e.radius - 4;
+  e.gnawing = d <= stopAt + 2;
+  if (e.gnawing) {
+    // Clamp onto the lantern rim and chew: light drains away steadily.
+    const a = Math.atan2(e.y - L.y, e.x - L.x);
+    e.x = L.x + Math.cos(a) * stopAt;
+    e.y = L.y + Math.sin(a) * stopAt;
+    e.vx = 0; e.vy = 0;
+    damageLantern(state, ENEMY_TYPES.gloommoth.lightDrain * state.modifiers.drainMult * dt);
+    if (chance(dt * 3)) burst(state, e.x, e.y, 1, '#ffd98f', 60, 2.5);
+  } else {
+    const wobble = Math.sin(e.t * 3.1 + e.seed) * 26;
+    steer(e, L.x + wobble, L.y + Math.cos(e.t * 2.3 + e.seed) * 18, ENEMY_TYPES.gloommoth.speed, dt, 3);
+  }
+}
+
+function updateWasp(state, e, dt) {
+  const p = state.player;
+  e.modeTimer -= dt;
+  if (e.mode === 'chase') {
+    const orbitA = e.seed + e.t * 0.7;
+    steer(e, p.x + Math.cos(orbitA) * 175, p.y + Math.sin(orbitA) * 175, ENEMY_TYPES.cinderwasp.speed, dt, 2.5);
+    if (e.modeTimer <= 0) { e.mode = 'aim'; e.modeTimer = 0.5; }
+  } else if (e.mode === 'aim') {
+    steer(e, e.x, e.y, 0, dt, 6);
+    e.dartX = p.x; e.dartY = p.y;
+    if (e.modeTimer <= 0) { e.mode = 'dart'; e.modeTimer = 0.42; cue(state, 'hit'); }
+  } else if (e.mode === 'dart') {
+    const dx = e.dartX - e.x;
+    const dy = e.dartY - e.y;
+    const d = Math.hypot(dx, dy) || 1;
+    e.vx = (dx / d) * 430;
+    e.vy = (dy / d) * 430;
+    e.x += e.vx * dt;
+    e.y += e.vy * dt;
+    if (e.modeTimer <= 0) { e.mode = 'chase'; e.modeTimer = range(1.1, 2.0); }
+  }
+}
+
+function updateBat(state, e, dt) {
+  const p = state.player;
+  e.modeTimer -= dt;
+  if (e.mode === 'chase') {
+    steer(e, p.x, p.y, ENEMY_TYPES.umbralbat.speed, dt, 1.6);
+    if (e.modeTimer <= 0) {
+      e.mode = 'swoop';
+      e.modeTimer = 0.85;
+      e.dartX = p.x; e.dartY = p.y;
     }
-    world.spawnQueue.sort((a, b) => a.at - b.at);
-    world.waveClock = 0;
-  };
+  } else if (e.mode === 'swoop') {
+    const dx = e.dartX - e.x;
+    const dy = e.dartY - e.y;
+    const d = Math.hypot(dx, dy) || 1;
+    const bend = Math.sin((0.85 - e.modeTimer) / 0.85 * Math.PI) * 130;
+    e.vx = (dx / d) * 305 + (-dy / d) * bend * 2.2;
+    e.vy = (dy / d) * 305 + (dx / d) * bend * 2.2;
+    e.x += e.vx * dt;
+    e.y += e.vy * dt;
+    if (e.modeTimer <= 0) { e.mode = 'chase'; e.modeTimer = range(1.4, 2.4); }
+  }
+}
 
-  // ---- particles and popups ------------------------------------------------
+function updateSpitter(state, e, dt) {
+  const p = state.player;
+  const anchorX = (p.x + state.lantern.x) / 2;
+  const anchorY = (p.y + state.lantern.y) / 2;
+  const d = Math.hypot(anchorX - e.x, anchorY - e.y);
+  const want = d > 320 ? ENEMY_TYPES.spitter.speed : -ENEMY_TYPES.spitter.speed * 0.6;
+  steer(e, anchorX, anchorY, Math.abs(want), dt, 2);
+  e.modeTimer -= dt;
+  if (e.modeTimer <= 0 && d < 430) {
+    e.modeTimer = 2.2;
+    const a = Math.atan2(p.y - e.y, p.x - e.x);
+    state.orbs.push({ x: e.x, y: e.y, vx: Math.cos(a) * ORB_SPEED, vy: Math.sin(a) * ORB_SPEED, grazed: false });
+    cue(state, 'hit');
+  }
+}
 
-  const burst = (x, y, count, color, speed, size, life) => {
-    for (let i = 0; i < count; i += 1) {
-      if (world.particles.length > 420) break;
-      const a = rng.range(0, TAU);
-      const v = rng.range(speed * 0.25, speed);
-      world.particles.push({
-        x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v,
-        life: rng.range(life * 0.5, life), maxLife: life,
-        size: rng.range(size * 0.5, size * 1.4), color,
+function updateBoss(state, dt) {
+  const b = state.boss;
+  if (!b) return;
+  const p = state.player;
+  b.t += dt;
+  b.modeTimer -= dt;
+  b.flash = Math.max(0, b.flash - dt);
+
+  if (b.mode === 'enter') {
+    b.y += 95 * dt;
+    if (b.modeTimer <= 0) { b.mode = 'hover'; b.modeTimer = range(2.2, 3.4); }
+    return;
+  }
+  if (b.mode === 'hover') {
+    const tx = VIEW_W / 2 + Math.sin(b.t * 0.45) * 300;
+    steer(b, tx, 138 + Math.sin(b.t * 0.9) * 26, 120, dt, 1.8);
+    b.burstTimer -= dt;
+    if (b.burstTimer <= 0) {
+      b.burstTimer = range(2.6, 3.6);
+      const n = int(10, 14);
+      const off = range(0, Math.PI * 2);
+      for (let i = 0; i < n; i++) {
+        const a = off + (i / n) * Math.PI * 2;
+        state.orbs.push({ x: b.x, y: b.y + 20, vx: Math.cos(a) * (ORB_SPEED * 0.8), vy: Math.sin(a) * (ORB_SPEED * 0.8), grazed: false });
+      }
+      cue(state, 'boss');
+    }
+    b.summonTimer -= dt;
+    if (b.summonTimer <= 0) {
+      b.summonTimer = range(6, 9);
+      spawnEnemy(state, 'gloommoth');
+      spawnEnemy(state, 'gloommoth');
+    }
+    if (b.modeTimer <= 0) {
+      b.mode = 'telegraph';
+      b.modeTimer = 0.8;
+      b.chargeX = p.x; b.chargeY = p.y;
+    }
+  } else if (b.mode === 'telegraph') {
+    b.chargeX = p.x; b.chargeY = p.y;
+    b.flash = 0.1;
+    if (b.modeTimer <= 0) { b.mode = 'charge'; b.modeTimer = 0.75; cue(state, 'boss'); }
+  } else if (b.mode === 'charge') {
+    const dx = b.chargeX - b.x;
+    const dy = b.chargeY - b.y;
+    const d = Math.hypot(dx, dy) || 1;
+    b.vx = (dx / d) * 520;
+    b.vy = (dy / d) * 520;
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    if (b.modeTimer <= 0) { b.mode = 'recover'; b.modeTimer = 1.1; }
+  } else if (b.mode === 'recover') {
+    steer(b, b.x, 140, 70, dt, 2);
+    if (b.modeTimer <= 0) { b.mode = 'hover'; b.modeTimer = range(2.4, 3.8); }
+  }
+
+  // The boss's bulk hurts on contact, whatever it is doing.
+  const d = Math.hypot(p.x - b.x, p.y - b.y);
+  if (d < b.radius * 0.72 + p.radius) hurtPlayer(state);
+}
+
+// ---------------------------------------------------------------- update
+
+export function updateWorld(state, input, dt) {
+  state.time += dt;
+  state.events.length = 0;
+  const p = state.player;
+  const mods = state.modifiers;
+
+  // Particles and floaters drift on in every phase.
+  for (const pt of state.particles) {
+    pt.life -= dt;
+    pt.x += pt.vx * dt;
+    pt.y += pt.vy * dt;
+    pt.vx *= 0.92;
+    pt.vy *= 0.92;
+  }
+  state.particles = state.particles.filter((pt) => pt.life > 0);
+  for (const f of state.floaters) {
+    f.life -= dt;
+    f.y -= 34 * dt;
+  }
+  state.floaters = state.floaters.filter((f) => f.life > 0);
+  state.lantern.gnawFlash = Math.max(0, state.lantern.gnawFlash - dt);
+
+  if (state.phase !== 'combat') return;
+
+  // --- spawning
+  if (state.spawnQueue.length > 0) {
+    state.spawnTimer -= dt;
+    if (state.spawnTimer <= 0) {
+      const next = state.spawnQueue.shift();
+      spawnEnemy(state, next.kind);
+      state.spawnTimer = state.spawnQueue.length > 0 ? state.spawnQueue[0].delay : 0;
+    }
+  }
+
+  // --- keeper movement
+  const ax = input.axisX();
+  const ay = input.axisY();
+  p.wingPhase += dt * (Math.abs(ax) + Math.abs(ay) > 0 ? 16 : 7);
+  p.aimAngle = Math.atan2(input.mouse.y - p.y, input.mouse.x - p.x);
+  p.invuln = Math.max(0, p.invuln - dt);
+  p.dashCooldown = Math.max(0, p.dashCooldown - dt);
+  p.fireTimer -= dt;
+
+  if (p.dashTimer > 0) {
+    p.dashTimer -= dt;
+    p.x += p.dashDirX * DASH_SPEED * dt;
+    p.y += p.dashDirY * DASH_SPEED * dt;
+    if (chance(0.85)) {
+      state.particles.push({
+        x: p.x, y: p.y, vx: range(-25, 25), vy: range(-25, 25),
+        life: 0.3, maxLife: 0.3, color: '#ffb347', size: range(2, 4),
       });
     }
-  };
+    // The dash burns what it crosses.
+    for (const e of state.enemies) {
+      if (!e.dead && Math.hypot(e.x - p.x, e.y - p.y) < e.radius + p.radius + 4) hurtEnemy(state, e, mods.dashDamage);
+    }
+    if (state.boss && Math.hypot(state.boss.x - p.x, state.boss.y - p.y) < state.boss.radius * 0.72 + p.radius + 4) {
+      hurtEnemy(state, state.boss, mods.dashDamage);
+      p.dashTimer = 0;
+    }
+  } else {
+    p.vx += ax * PLAYER_ACCEL * dt;
+    p.vy += ay * PLAYER_ACCEL * dt;
+    const damp = Math.max(0, 1 - PLAYER_DRAG * dt);
+    p.vx *= damp;
+    p.vy *= damp;
+    const sp = Math.hypot(p.vx, p.vy);
+    const cap = PLAYER_SPEED * mods.speedMult;
+    if (sp > cap) {
+      p.vx = (p.vx / sp) * cap;
+      p.vy = (p.vy / sp) * cap;
+    }
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    if (input.dashHeld() && p.dashCooldown <= 0 && (ax !== 0 || ay !== 0 || input.firing())) {
+      const d = Math.hypot(ax, ay);
+      if (d > 0) { p.dashDirX = ax / d; p.dashDirY = ay / d; }
+      else { p.dashDirX = Math.cos(p.aimAngle); p.dashDirY = Math.sin(p.aimAngle); }
+      p.dashTimer = DASH_TIME;
+      p.dashCooldown = DASH_COOLDOWN * mods.dashCooldownMult;
+      p.invuln = Math.max(p.invuln, DASH_TIME + 0.05);
+      cue(state, 'dash');
+    }
+  }
+  p.x = Math.max(p.radius, Math.min(VIEW_W - p.radius, p.x));
+  p.y = Math.max(p.radius, Math.min(VIEW_H - p.radius, p.y));
 
-  const popup = (x, y, text, color) => {
-    world.popups.push({ x, y, text, color, life: 0.9 });
-    if (world.popups.length > 24) world.popups.shift();
-  };
-
-  // ---- scoring --------------------------------------------------------------
-
-  const addScore = (base, x, y) => {
-    const gained = base * world.combo.multiplier;
-    world.score += gained;
-    if (base >= 100) popup(x, y, `+${gained}`, '#ffd97a');
-  };
-
-  const registerKill = (foe) => {
-    world.burned += 1;
-    world.combo.count += 1;
-    world.combo.timer = COMBO.window;
-    world.combo.multiplier = Math.min(COMBO.maxMultiplier, 1 + Math.floor(world.combo.count / 5));
-    addScore(foe.score, foe.x, foe.y);
-    for (let i = 0; i < foe.sap; i += 1) {
-      const a = rng.range(0, TAU);
-      world.saps.push({
-        x: foe.x + Math.cos(a) * 8, y: foe.y + Math.sin(a) * 8,
-        vx: Math.cos(a) * 60, vy: Math.sin(a) * 60, age: rng.range(0, TAU),
+  // --- firing ember bolts
+  if (input.firing() && p.fireTimer <= 0 && p.dashTimer <= 0) {
+    p.fireTimer = BASE_FIRE_INTERVAL * mods.fireMult;
+    const streams = mods.streams;
+    for (let s = 0; s < streams; s++) {
+      const spread = (s - (streams - 1) / 2) * 0.09;
+      const a = p.aimAngle + spread;
+      state.bolts.push({
+        x: p.x + Math.cos(a) * 16, y: p.y + Math.sin(a) * 16,
+        vx: Math.cos(a) * BOLT_SPEED, vy: Math.sin(a) * BOLT_SPEED,
+        pierce: mods.pierce, hitIds: [],
       });
     }
-  };
+    cue(state, 'shoot');
+  }
 
-  // ---- damage -----------------------------------------------------------------
-
-  const hurtPlayer = (fromX, fromY) => {
-    const p = world.player;
-    if (p.invincibleTimer > 0 || p.dashTimer > 0 || world.over) return;
-    world.lives -= 1;
-    p.invincibleTimer = PLAYER.hurtInvincible;
-    world.shake = Math.max(world.shake, 13);
-    world.combo.count = 0;
-    world.combo.multiplier = 1;
-    burst(p.x, p.y, 26, '#ff5d73', 260, 3.4, 0.6);
-    burst(p.x, p.y, 14, '#ffb43a', 180, 2.6, 0.5);
-    popup(p.x, p.y - 26, 'HIT!', '#ff5d73');
-    world.events.push('hurt');
-    if (world.lives <= 0) {
-      world.over = 'lives';
-      world.events.push('gameover');
+  // --- nova charm
+  if (mods.novaLevel > 0) {
+    mods.novaTimer -= dt;
+    if (mods.novaTimer <= 0) {
+      mods.novaTimer = 6;
+      burst(state, p.x, p.y, 26, '#ffd98f', 300, 4);
+      for (const e of state.enemies) {
+        if (!e.dead && Math.hypot(e.x - p.x, e.y - p.y) < 165) hurtEnemy(state, e, mods.novaLevel);
+      }
+      if (state.boss && Math.hypot(state.boss.x - p.x, state.boss.y - p.y) < 165 + state.boss.radius * 0.5) {
+        hurtEnemy(state, state.boss, mods.novaLevel);
+      }
+      cue(state, 'die');
     }
-  };
+  }
 
-  const killFoe = (foe) => {
-    foe.dead = true;
-    registerKill(foe);
-    if (foe.kind === 'duskmaw') {
-      burst(foe.x, foe.y, 90, '#b48be8', 340, 4, 1.1);
-      burst(foe.x, foe.y, 50, '#ffb43a', 240, 3, 0.9);
-      world.shake = Math.max(world.shake, 16);
-      world.boss = null;
-      world.events.push('bigburn');
-    } else {
-      burst(foe.x, foe.y, foe.kind === 'umbralbat' ? 22 : 13, foe.kind === 'cinderwasp' ? '#ff5d8f' : '#8b7bd8', 210, 3, 0.6);
-      world.events.push('burn');
+  // --- enemies
+  for (const e of state.enemies) {
+    if (e.dead) continue;
+    e.t += dt;
+    e.flash = Math.max(0, e.flash - dt);
+    if (e.kind === 'gloommoth') updateMoth(state, e, dt);
+    else if (e.kind === 'cinderwasp') updateWasp(state, e, dt);
+    else if (e.kind === 'umbralbat') updateBat(state, e, dt);
+    else if (e.kind === 'spitter') updateSpitter(state, e, dt);
+    e.x = Math.max(e.radius, Math.min(VIEW_W - e.radius, e.x));
+    e.y = Math.max(e.radius, Math.min(VIEW_H - e.radius, e.y));
+    // Body contact with the keeper hurts, and the attacker is spent.
+    if (Math.hypot(e.x - p.x, e.y - p.y) < e.radius + p.radius && p.dashTimer <= 0) {
+      hurtPlayer(state);
+      if (p.invuln > 0 || state.phase === 'over') killEnemyQuiet(state, e);
     }
-  };
+  }
+  updateBoss(state, dt);
+  state.enemies = state.enemies.filter((e) => !e.dead);
 
-  const damageFoe = (foe, damage, angle) => {
-    foe.hp -= damage;
-    foe.flash = 0.09;
-    foe.x += Math.cos(angle) * 2.2;
-    foe.y += Math.sin(angle) * 2.2;
-    if (foe.hp <= 0 && !foe.dead) killFoe(foe);
-  };
-
-  // ---- the step -----------------------------------------------------------------
-
-  world.waveClock = 0;
-
-  world.step = (dt, control) => {
-    if (world.over) {
-      stepCosmetics(dt);
-      return;
-    }
-    world.time += dt;
-    if (world.banner > 0) world.banner -= dt;
-    if (world.shake > 0) world.shake = Math.max(0, world.shake - dt * 26);
-    stepCombo(dt);
-    stepSpawning(dt);
-    stepPlayer(dt, control);
-    stepFoes(dt);
-    stepBolts(dt);
-    stepOrbs(dt);
-    stepSaps(dt);
-    stepNova(dt);
-    stepCosmetics(dt);
-    // Wave cleared?
-    if (world.waveActive && world.spawnQueue.length === 0 && world.foes.length === 0) {
-      world.waveActive = false;
-      const bonus = 100 * world.wave;
-      world.score += bonus;
-      popup(LANTERN.x, LANTERN.y - 90, `WAVE ${world.wave} CLEAR  +${bonus}`, '#7ae7ff');
-      world.events.push('waveclear');
-    }
-  };
-
-  const stepCombo = (dt) => {
-    if (world.combo.timer > 0) {
-      world.combo.timer -= dt;
-      if (world.combo.timer <= 0) {
-        world.combo.count = 0;
-        world.combo.multiplier = 1;
+  // --- bolts vs enemies
+  for (const b of state.bolts) {
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    if (b.x < -20 || b.x > VIEW_W + 20 || b.y < -20 || b.y > VIEW_H + 20) { b.dead = true; continue; }
+    const targets = state.boss ? state.enemies.concat([state.boss]) : state.enemies;
+    for (const e of targets) {
+      if (e.dead || b.hitIds.includes(e.id)) continue;
+      const rr = e.kind === 'duskmaw' ? e.radius * 0.78 : e.radius;
+      if (Math.hypot(e.x - b.x, e.y - b.y) < rr + 4) {
+        b.hitIds.push(e.id);
+        hurtEnemy(state, e, 1);
+        if (b.pierce > 0) b.pierce -= 1;
+        else { b.dead = true; }
+        break;
       }
     }
-  };
+  }
+  state.bolts = state.bolts.filter((b) => !b.dead);
+  state.enemies = state.enemies.filter((e) => !e.dead);
 
-  const stepSpawning = (dt) => {
-    if (!world.waveActive) return;
-    world.waveClock += dt;
-    while (world.spawnQueue.length > 0 && world.spawnQueue[0].at <= world.waveClock) {
-      const next = world.spawnQueue.shift();
-      if (next.kind === 'duskmaw') {
-        spawnFoe('duskmaw', FIELD.width / 2, -70);
-      } else {
-        const p = rng.edgePoint(FIELD.width, FIELD.height, 30);
-        spawnFoe(next.kind, p.x, p.y);
-      }
+  // --- orbs vs keeper and lantern
+  for (const o of state.orbs) {
+    o.x += o.vx * dt;
+    o.y += o.vy * dt;
+    if (o.x < -20 || o.x > VIEW_W + 20 || o.y < -20 || o.y > VIEW_H + 20) { o.dead = true; continue; }
+    const dp = Math.hypot(o.x - p.x, o.y - p.y);
+    if (dp < ORB_RADIUS + p.radius) {
+      o.dead = true;
+      hurtPlayer(state);
+      continue;
     }
-  };
-
-  const stepPlayer = (dt, control) => {
-    const p = world.player;
-    const s = world.stats;
-    if (p.invincibleTimer > 0) p.invincibleTimer -= dt;
-    if (p.dashCooldownTimer > 0) p.dashCooldownTimer -= dt;
-    p.wingPhase += dt * 26;
-
-    let mx = control.moveX;
-    let my = control.moveY;
-    const len = Math.hypot(mx, my);
-    if (len > 1) { mx /= len; my /= len; }
-
-    if (control.dash && p.dashCooldownTimer <= 0 && p.dashTimer <= 0) {
-      p.dashTimer = PLAYER.dashTime;
-      p.dashCooldownTimer = s.dashCooldown;
-      if (len > 0.1) { p.dashDirX = mx; p.dashDirY = my; }
-      else { p.dashDirX = Math.cos(p.aim); p.dashDirY = Math.sin(p.aim); }
-      world.events.push('dash');
-      burst(p.x, p.y, 8, '#7ae7ff', 120, 2.4, 0.35);
+    if (!o.grazed && dp < GRAZE_DISTANCE + ORB_RADIUS) {
+      o.grazed = true;
+      state.score += GRAZE_POINTS;
+      addFloater(state, p.x, p.y - 22, `+${GRAZE_POINTS} GRAZE`, '#7be3ff');
     }
-    if (p.dashTimer > 0) {
-      p.dashTimer -= dt;
-      p.vx = p.dashDirX * PLAYER.dashSpeed;
-      p.vy = p.dashDirY * PLAYER.dashSpeed;
-    } else {
-      p.vx = mx * s.speed;
-      p.vy = my * s.speed;
+    if (Math.hypot(o.x - state.lantern.x, o.y - state.lantern.y) < ORB_RADIUS + LANTERN_HIT_RADIUS) {
+      o.dead = true;
+      damageLantern(state, 4);
+      cue(state, 'lanternHurt');
+      burst(state, state.lantern.x, state.lantern.y, 8, '#8b5cf6', 140, 3);
     }
-    p.x = Math.min(FIELD.width - p.radius - 4, Math.max(p.radius + 4, p.x + p.vx * dt));
-    p.y = Math.min(FIELD.height - p.radius - 4, Math.max(p.radius + 4, p.y + p.vy * dt));
+  }
+  state.orbs = state.orbs.filter((o) => !o.dead);
 
-    // Aim and fire.
-    p.aim = Math.atan2(control.aimY - p.y, control.aimX - p.x);
-    if (p.fireTimer > 0) p.fireTimer -= dt;
-    if (control.firing && p.fireTimer <= 0) {
-      p.fireTimer = s.fireInterval;
-      const streams = s.streams;
-      for (let i = 0; i < streams; i += 1) {
-        const spread = streams === 1 ? 0 : (i - (streams - 1) / 2) * 0.11;
-        const a = p.aim + spread;
-        world.bolts.push({
-          x: p.x + Math.cos(p.aim) * 16, y: p.y + Math.sin(p.aim) * 16,
-          vx: Math.cos(a) * s.boltSpeed, vy: Math.sin(a) * s.boltSpeed,
-          damage: s.boltDamage, pierce: s.pierce, life: 1.15, angle: a,
-        });
-      }
-      world.events.push('shoot');
+  // --- sap drift and pickup
+  const magnetR = SAP_MAGNET_RADIUS * mods.magnetMult;
+  for (const s of state.saps) {
+    s.t += dt * 4;
+    s.vx *= 0.9;
+    s.vy *= 0.9;
+    const d = Math.hypot(p.x - s.x, p.y - s.y);
+    if (d < magnetR) {
+      const pull = SAP_FLY_SPEED * (1 - d / (magnetR * 1.6));
+      s.vx += ((p.x - s.x) / (d || 1)) * pull * dt * 6;
+      s.vy += ((p.y - s.y) / (d || 1)) * pull * dt * 6;
     }
-  };
-
-  const stepFoes = (dt) => {
-    const p = world.player;
-    const L = world.lantern;
-    let gnawers = 0;
-    for (const foe of world.foes) {
-      foe.age += dt;
-      if (foe.flash > 0) foe.flash -= dt;
-      const toLantern = Math.atan2(L.y - foe.y, L.x - foe.x);
-      const distLantern = Math.hypot(L.x - foe.x, L.y - foe.y);
-      const distPlayer = Math.hypot(p.x - foe.x, p.y - foe.y);
-
-      if (foe.kind === 'gloommoth' || foe.kind === 'umbralbat') {
-        const wobble = Math.sin(foe.age * 3.1 + foe.phase) * 0.75;
-        const reach = LANTERN.radius + foe.radius + 4;
-        if (distLantern > reach) {
-          foe.gnawing = false;
-          const a = toLantern + wobble * 0.5;
-          foe.vx = Math.cos(a) * foe.speed;
-          foe.vy = Math.sin(a) * foe.speed;
-        } else {
-          foe.gnawing = true;
-          foe.vx = 0; foe.vy = 0;
-          foe.x = L.x + Math.cos(toLantern) * reach;
-          foe.y = L.y + Math.sin(toLantern) * reach;
-        }
-      } else if (foe.kind === 'cinderwasp') {
-        foe.stateTimer -= dt;
-        if (foe.state === 'enter' || foe.state === 'rest') {
-          const a = Math.atan2(p.y - foe.y, p.x - foe.x);
-          foe.vx = Math.cos(a) * foe.speed * 0.45;
-          foe.vy = Math.sin(a) * foe.speed * 0.45;
-          if (foe.stateTimer <= 0) { foe.state = 'aim'; foe.stateTimer = 0.42; }
-        } else if (foe.state === 'aim') {
-          foe.vx *= 0.86; foe.vy *= 0.86;
-          foe.aimX = p.x; foe.aimY = p.y;
-          if (foe.stateTimer <= 0) {
-            foe.state = 'dart';
-            foe.stateTimer = 0.42;
-            const a = Math.atan2(foe.aimY - foe.y, foe.aimX - foe.x);
-            foe.vx = Math.cos(a) * foe.speed * 3.1;
-            foe.vy = Math.sin(a) * foe.speed * 3.1;
-          }
-        } else if (foe.state === 'dart') {
-          if (foe.stateTimer <= 0) { foe.state = 'rest'; foe.stateTimer = rng.range(0.5, 0.9); }
-        }
-      } else if (foe.kind === 'spitter') {
-        const a = Math.atan2(p.y - foe.y, p.x - foe.x);
-        const want = 285;
-        const radial = distPlayer > want + 24 ? 1 : distPlayer < want - 24 ? -1 : 0;
-        const strafe = Math.sin(foe.age * 1.4 + foe.phase) > 0 ? 1 : -1;
-        foe.vx = Math.cos(a) * foe.speed * radial + Math.cos(a + Math.PI / 2) * foe.speed * 0.6 * strafe;
-        foe.vy = Math.sin(a) * foe.speed * radial + Math.sin(a + Math.PI / 2) * foe.speed * 0.6 * strafe;
-        foe.fireTimer -= dt;
-        if (foe.fireTimer <= 0 && distPlayer < 430) {
-          foe.fireTimer = rng.range(2.1, 2.9);
-          const lead = 0.35;
-          const ta = Math.atan2((p.y + p.vy * lead) - foe.y, (p.x + p.vx * lead) - foe.x);
-          world.orbs.push({
-            x: foe.x, y: foe.y, vx: Math.cos(ta) * 195, vy: Math.sin(ta) * 195,
-            radius: 7, life: 3.4, grazed: false,
-          });
-          world.events.push('spit');
-        }
-      } else if (foe.kind === 'duskmaw') {
-        stepBoss(foe, dt);
-      }
-
-      if (!foe.gnawing && foe.kind !== 'duskmaw') {
-        foe.x += foe.vx * dt;
-        foe.y += foe.vy * dt;
-      }
-      if (foe.gnawing) gnawers += foe.drain;
-
-      // Touching the keeper?
-      if (distPlayer < foe.radius + p.radius - 2) {
-        if (p.dashTimer > 0) {
-          damageFoe(foe, 2, Math.atan2(foe.y - p.y, foe.x - p.x));
-        } else if (p.invincibleTimer <= 0) {
-          hurtPlayer(foe.x, foe.y);
-          if (!foe.dead && foe.kind !== 'duskmaw') killFoeSilent(foe);
-        }
-      }
+    s.x += s.vx * dt;
+    s.y += s.vy * dt;
+    if (d < SAP_PICKUP_RADIUS) {
+      s.dead = true;
+      state.sapCollected += 1;
+      state.score += 5;
+      cue(state, 'pickup');
     }
-    world.foes = world.foes.filter((f) => !f.dead);
-    L.gnawers = gnawers;
-    if (gnawers > 0) {
-      L.light -= LANTERN.drainPerSecond * gnawers * dt;
-      if (rng.chance(dt * 6)) world.events.push('lanternHit');
-      if (L.light <= 0) {
-        L.light = 0;
-        world.over = 'lantern';
-        world.events.push('gameover');
-      }
-    }
-  };
+  }
+  state.saps = state.saps.filter((s) => !s.dead);
 
-  const killFoeSilent = (foe) => {
-    foe.dead = true;
-    burst(foe.x, foe.y, 12, '#8b7bd8', 190, 3, 0.55);
-    if (foe.kind === 'duskmaw') world.boss = null;
-  };
+  // --- combo decay
+  if (state.combo.timer > 0) {
+    state.combo.timer -= dt;
+    if (state.combo.timer <= 0) {
+      state.combo.chain = 0;
+      state.combo.mult = 1;
+    }
+  }
 
-  const stepBoss = (foe, dt) => {
-    const p = world.player;
-    const L = world.lantern;
-    if (foe.chargeState === 'telegraph') {
-      foe.stateTimer -= dt;
-      foe.vx *= 0.8; foe.vy *= 0.8;
-      if (foe.stateTimer <= 0) {
-        foe.chargeState = 'charging';
-        foe.stateTimer = BOSS.chargeTime;
-        const a = Math.atan2(p.y - foe.y, p.x - foe.x);
-        foe.chargeDirX = Math.cos(a);
-        foe.chargeDirY = Math.sin(a);
-      }
-    } else if (foe.chargeState === 'charging') {
-      foe.stateTimer -= dt;
-      foe.vx = foe.chargeDirX * BOSS.chargeSpeed;
-      foe.vy = foe.chargeDirY * BOSS.chargeSpeed;
-      if (foe.stateTimer <= 0) foe.chargeState = '';
-    } else {
-      // Hover above the lantern, swaying like a terrible moon.
-      const hx = L.x + Math.sin(foe.age * 0.5) * 210;
-      const hy = 168 + Math.sin(foe.age * 0.83) * 34;
-      const a = Math.atan2(hy - foe.y, hx - foe.x);
-      foe.vx = Math.cos(a) * foe.speed * 2.2;
-      foe.vy = Math.sin(a) * foe.speed * 2.2;
-      foe.chargeTimer -= dt;
-      if (foe.chargeTimer <= 0) {
-        foe.chargeTimer = BOSS.chargeEvery * rng.range(0.85, 1.2);
-        foe.chargeState = 'telegraph';
-        foe.stateTimer = 0.55;
-      }
-    }
-    foe.x += foe.vx * dt;
-    foe.y += foe.vy * dt;
-    foe.x = Math.min(FIELD.width - 40, Math.max(40, foe.x));
-    foe.y = Math.min(FIELD.height - 60, Math.max(50, foe.y));
+  // --- wave clear?
+  if (state.phase === 'combat' && state.spawnQueue.length === 0 && state.enemies.length === 0 && !state.boss) {
+    const bonus = WAVE_CLEAR_BONUS * state.wave;
+    state.score += bonus;
+    addFloater(state, state.lantern.x, state.lantern.y - 70, `WAVE ${state.wave} HELD  +${bonus}`, '#ffd98f');
+    cue(state, 'waveClear');
+    state.offers = drawOffers(state, shuffled);
+    state.phase = 'gift';
+  }
+}
 
-    foe.burstTimer -= dt;
-    if (foe.burstTimer <= 0) {
-      foe.burstTimer = BOSS.burstEvery * (foe.hp < foe.maxHp / 2 ? 0.72 : 1);
-      const base = rng.range(0, TAU);
-      const n = BOSS.burstOrbs + (foe.hp < foe.maxHp / 2 ? 4 : 0);
-      for (let i = 0; i < n; i += 1) {
-        const a = base + (i / n) * TAU;
-        world.orbs.push({
-          x: foe.x, y: foe.y, vx: Math.cos(a) * BOSS.orbSpeed, vy: Math.sin(a) * BOSS.orbSpeed,
-          radius: 7, life: 5.5, grazed: false,
-        });
-      }
-      world.events.push('burst');
-    }
-    foe.summonTimer -= dt;
-    if (foe.summonTimer <= 0) {
-      foe.summonTimer = BOSS.summonEvery;
-      const minions = world.foes.filter((f) => f.kind === 'gloommoth').length;
-      if (minions < 7) {
-        for (let i = 0; i < BOSS.summonCount; i += 1) {
-          const f = spawnFoe('gloommoth', foe.x + rng.range(-50, 50), foe.y + rng.range(10, 50));
-          f.age = rng.range(0, 10);
-        }
-        world.events.push('summon');
-      }
-    }
-  };
+// An enemy that spent itself against the keeper dies without score or sap.
+function killEnemyQuiet(state, e) {
+  e.dead = true;
+  burst(state, e.x, e.y, 10, '#b9a7ff', 160, 3);
+}
 
-  const stepBolts = (dt) => {
-    const p = world.player;
-    for (const bolt of world.bolts) {
-      bolt.x += bolt.vx * dt;
-      bolt.y += bolt.vy * dt;
-      bolt.life -= dt;
-      for (const foe of world.foes) {
-        if (foe.dead) continue;
-        const d = Math.hypot(foe.x - bolt.x, foe.y - bolt.y);
-        if (d < foe.radius + 4) {
-          damageFoe(foe, bolt.damage, bolt.angle);
-          burst(bolt.x, bolt.y, 3, '#ffd97a', 130, 2, 0.3);
-          if (bolt.pierce > 0) bolt.pierce -= 1;
-          else { bolt.life = 0; break; }
-        }
-      }
-    }
-    world.bolts = world.bolts.filter((b) => b.life > 0 && b.x > -30 && b.x < FIELD.width + 30 && b.y > -30 && b.y < FIELD.height + 30);
-    world.foes = world.foes.filter((f) => !f.dead);
-    void p;
-  };
-
-  const stepOrbs = (dt) => {
-    const p = world.player;
-    for (const orb of world.orbs) {
-      orb.x += orb.vx * dt;
-      orb.y += orb.vy * dt;
-      orb.life -= dt;
-      const d = Math.hypot(p.x - orb.x, p.y - orb.y);
-      if (d < orb.radius + p.radius - 2) {
-        orb.life = 0;
-        hurtPlayer(orb.x, orb.y);
-      } else if (!orb.grazed && d < COMBO.grazeRadius + p.radius && p.dashTimer <= 0) {
-        orb.grazed = true;
-        world.score += COMBO.grazePoints;
-        popup(p.x, p.y - 24, 'GRAZE +15', '#7ae7ff');
-        world.events.push('graze');
-      }
-    }
-    world.orbs = world.orbs.filter((o) => o.life > 0 && o.x > -40 && o.x < FIELD.width + 40 && o.y > -40 && o.y < FIELD.height + 40);
-  };
-
-  const stepSaps = (dt) => {
-    const p = world.player;
-    let chain = 0;
-    for (const sap of world.saps) {
-      sap.age += dt;
-      const d = Math.hypot(p.x - sap.x, p.y - sap.y);
-      if (d < world.stats.magnetRadius) {
-        const a = Math.atan2(p.y - sap.y, p.x - sap.x);
-        const pull = 560 * (1 - d / (world.stats.magnetRadius * 1.6));
-        sap.vx += Math.cos(a) * pull * dt * 4;
-        sap.vy += Math.sin(a) * pull * dt * 4;
-      }
-      sap.vx *= 0.92;
-      sap.vy *= 0.92;
-      sap.x += sap.vx * dt;
-      sap.y += sap.vy * dt;
-      if (d < SAP.collectRadius + 8) {
-        sap.dead = true;
-        world.sapCollected += SAP.value;
-        chain += 1;
-        burst(sap.x, sap.y, 4, '#7ae7ff', 90, 2, 0.3);
-      }
-    }
-    if (chain > 0) world.events.push(`pickup:${Math.min(chain, 8)}`);
-    world.saps = world.saps.filter((s) => !s.dead);
-  };
-
-  const stepNova = (dt) => {
-    const s = world.stats;
-    if (s.novaEvery <= 0) return;
-    s.novaTimer -= dt;
-    if (s.novaTimer <= 0) {
-      s.novaTimer = s.novaEvery;
-      const p = world.player;
-      for (const foe of world.foes) {
-        if (Math.hypot(foe.x - p.x, foe.y - p.y) < 165) damageFoe(foe, 3, Math.atan2(foe.y - p.y, foe.x - p.x));
-      }
-      for (let i = 0; i < 30; i += 1) {
-        const a = (i / 30) * TAU;
-        world.particles.push({
-          x: p.x + Math.cos(a) * 150, y: p.y + Math.sin(a) * 150,
-          vx: Math.cos(a) * 60, vy: Math.sin(a) * 60, life: 0.3, maxLife: 0.3, size: 3, color: '#ffb43a',
-        });
-      }
-      world.events.push('nova');
-      world.foes = world.foes.filter((f) => !f.dead);
-    }
-  };
-
-  const stepCosmetics = (dt) => {
-    for (const pt of world.particles) {
-      pt.life -= dt;
-      pt.x += pt.vx * dt;
-      pt.y += pt.vy * dt;
-      pt.vx *= 0.94;
-      pt.vy *= 0.94;
-    }
-    world.particles = world.particles.filter((pt) => pt.life > 0);
-    for (const pp of world.popups) {
-      pp.life -= dt;
-      pp.y -= 34 * dt;
-    }
-    world.popups = world.popups.filter((pp) => pp.life > 0);
-  };
-
-  world.reset();
-  return world;
+// Called by main.js when the player picks one of the offered gifts.
+export function chooseGift(state, index) {
+  const gift = state.offers[index];
+  if (!gift || state.phase !== 'gift') return;
+  gift.apply(state);
+  cue(state, 'gift');
+  state.offers = [];
+  startWave(state, state.wave + 1);
 }

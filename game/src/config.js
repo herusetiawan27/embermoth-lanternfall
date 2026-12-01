@@ -1,68 +1,79 @@
-// EMBERMOTH: Lanternfall — tuning constants for the whole game.
-// Every number the world, the waves and the renderer share lives here, so the
-// balance of the game can be read (and changed) in one place.
+// config.js — every shared constant for Embermoth: Lanternfall lives here so
+// the tuning of the game can be read (and nudged) in one place. The arena is
+// a fixed logical stage of 1280x800; the renderer scales it to the window.
 
-/** The logical size of the garden arena; the canvas scales it to the window. */
-export const FIELD = { width: 1280, height: 800 };
+export const VIEW_W = 1280;
+export const VIEW_H = 800;
 
-/** Fixed simulation step, in seconds: the world always advances by this much. */
-export const STEP = 1 / 120;
+// The Great Lantern stands at the centre of the garden and never moves.
+export const LANTERN_X = VIEW_W / 2;
+export const LANTERN_Y = VIEW_H / 2 + 6;
+export const LANTERN_MAX_LIGHT = 100;
+export const LANTERN_HIT_RADIUS = 30;
 
-/** The Emberkeeper (the player): a brass firefly guarding the lantern. */
-export const PLAYER = {
-  radius: 14,
-  speed: 265, // px per second
-  lives: 3,
-  maxLives: 5,
-  fireInterval: 0.21, // seconds between ember bolts
-  boltSpeed: 640,
-  boltDamage: 1,
-  dashTime: 0.16, // seconds of dash
-  dashCooldown: 1.6,
-  dashSpeed: 980,
-  hurtInvincible: 1.4, // seconds of grace after losing a life
+// Pip, the Emberkeeper.
+export const PLAYER_START_HEARTS = 3;
+export const PLAYER_MAX_HEARTS = 5;
+export const PLAYER_RADIUS = 11;
+export const PLAYER_SPEED = 262;
+export const PLAYER_ACCEL = 2400;
+export const PLAYER_DRAG = 6.5;
+export const BOLT_SPEED = 580;
+export const BOLT_RADIUS = 4;
+export const BASE_FIRE_INTERVAL = 0.16; // seconds between ember bolts
+export const DASH_TIME = 0.16;
+export const DASH_SPEED = 940;
+export const DASH_COOLDOWN = 1.15;
+export const HURT_INVULN_TIME = 1.4;
+
+// Scoring.
+export const COMBO_WINDOW = 3.0; // seconds to chain a kill before combo fades
+export const COMBO_MAX = 8;
+export const GRAZE_POINTS = 15;
+export const GRAZE_DISTANCE = 30;
+export const WAVE_CLEAR_BONUS = 100; // multiplied by the wave just cleared
+export const SAP_PER_KILL_MIN = 1;
+export const SAP_PER_KILL_MAX = 3;
+export const SAP_MAGNET_RADIUS = 90;
+export const SAP_PICKUP_RADIUS = 20;
+export const SAP_FLY_SPEED = 460;
+
+// Enemy tuning. hp is in ember-bolt hits; speed in px/s; score is the base
+// value before the combo multiplier is applied.
+export const ENEMY_TYPES = {
+  gloommoth: { hp: 3, speed: 74, radius: 15, score: 50, lightDrain: 0.9 },
+  cinderwasp: { hp: 2, speed: 118, radius: 12, score: 80 },
+  umbralbat: { hp: 9, speed: 96, radius: 19, score: 150 },
+  spitter: { hp: 4, speed: 62, radius: 14, score: 120 },
 };
 
-/** The Great Lantern at the garden's heart: if its light dies, the night wins. */
-export const LANTERN = {
-  x: FIELD.width / 2,
-  y: FIELD.height / 2 + 26,
-  radius: 30,
-  maxLight: 100,
-  drainPerSecond: 0.9, // light per second per unit of gnawing weight on the lantern
-};
+export const ORB_SPEED = 215;
+export const ORB_RADIUS = 6;
 
-/** Starlight Sap: the glow dropped by burned moths, spent on upgrades. */
-export const SAP = { magnetRadius: 120, collectRadius: 26, value: 1 };
+// Duskmaw, the boss that stirs on every fifth wave.
+export const BOSS_BASE_HP = 130;
+export const BOSS_HP_PER_CYCLE = 55; // extra hp on waves 10, 15, ...
+export const BOSS_RADIUS = 64;
+export const BOSS_SCORE = 1500;
 
-/** Combo: kills in quick succession raise the score multiplier. */
-export const COMBO = { window: 3.0, maxMultiplier: 8, grazeRadius: 30, grazePoints: 15 };
-
-/** Enemy kinds, by the name the wave table uses. */
-export const FOE = {
-  gloommoth: { radius: 16, hp: 2, speed: 52, score: 50, sap: 1, drain: 1 },
-  cinderwasp: { radius: 12, hp: 2, speed: 118, score: 80, sap: 1, drain: 0 },
-  umbralbat: { radius: 20, hp: 6, speed: 74, score: 150, sap: 3, drain: 1 },
-  spitter: { radius: 17, hp: 4, speed: 44, score: 120, sap: 2, drain: 0 },
-  duskmaw: { radius: 58, hp: 240, speed: 30, score: 2000, sap: 24, drain: 3 },
-};
-
-/** The palette: amber for everything that is yours, violet for the gloom. */
-export const INK = {
-  night: '#0a0e24',
-  nightDeep: '#060818',
-  garden: '#101a38',
-  gardenFar: '#0c1330',
-  amber: '#ffb43a',
-  amberHot: '#ffd97a',
-  ember: '#ff7a26',
-  sap: '#7ae7ff',
-  heart: '#ff5d73',
-  gloom: '#8b7bd8',
-  gloomDark: '#3a2f66',
-  wasp: '#ff5d8f',
-  bat: '#b48be8',
-  spit: '#c65df0',
-  bone: '#f4ead2',
-  boneDim: '#a89c83',
+// Palette — deep night blues lit by warm lantern amber and violet gloom.
+export const COLORS = {
+  skyTop: '#070b1e',
+  skyBottom: '#131c3f',
+  hillFar: '#0d1531',
+  hillNear: '#101a3d',
+  grass: '#0a2e2a',
+  moon: '#cdd8ea',
+  amber: '#ffbf5e',
+  amberHot: '#ffd98f',
+  ember: '#ffb347',
+  cream: '#ffe9c4',
+  violet: '#8b5cf6',
+  gloom: '#6d28d9',
+  wasp: '#e8b13a',
+  bat: '#4c3a8f',
+  spitter: '#7c5cd6',
+  sap: '#7be3ff',
+  heart: '#ff6b81',
+  textDim: '#9fb4d8',
 };
